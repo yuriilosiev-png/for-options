@@ -2564,11 +2564,9 @@ function calcPnL(spotAtPoint, dayFraction, ivShiftPct) {
   // dayFraction !== 0 и замыкание не срабатывало.
   // Теперь mark применяется только в самой точке текущего спота, где она и
   // осмысленна; все остальные точки считаются через Блэка-Шоулза.
-  const _spotTol = Math.max(S.spotPrice * 0.001, 1e-6);
   const slidersAtDefault = (ivShiftPct === 0)
     && (dayFraction === 0)
-    && (S.priceSlider === 50)                              // ползунок цены в центре
-    && (Math.abs(spotAtPoint - S.spotPrice) <= _spotTol);  // и считаем именно текущий спот
+    && atSpotPoint(spotAtPoint);   // v52: именно точка спота, а не «центр шкалы»
   for (const leg of S.legs) {
     if (leg.type === 'perp' || leg.type === 'future') {
       const dir = leg.direction === 'buy' ? 1 : -1;
@@ -3042,6 +3040,28 @@ function getSliderPrice() {
   return pMin + (S.priceSlider/100)*(pMax-pMin);
 }
 
+// v52: позиция ползунка, которая соответствует ТЕКУЩЕМУ СПОТУ.
+// Раньше везде считалось, что спот — это 50, то есть середина шкалы. Это неверно:
+// getPriceRange() строит диапазон так, чтобы вместить страйки с запасом
+// (lo = min(spot-span, minStrike-pad), hi = max(spot+span, maxStrike+pad)), и при
+// несимметричных страйках центр шкалы уезжает от спота. На длинном стрэнгле
+// 1800/2400 при споте 1934 середина оказывалась около 2020 — правая панель
+// считала P&L не в той точке.
+function spotSliderPos() {
+  const [pMin, pMax] = getPriceRange();
+  if (!(pMax > pMin)) return 50;
+  return Math.max(0, Math.min(100, 100 * (S.spotPrice - pMin) / (pMax - pMin)));
+}
+
+// v52: единый признак «считаем в точке текущего спота». Проверяем ЦЕНУ, а не номер
+// позиции ползунка — иначе таблица ног и правая панель расходились: в таблице
+// условием было S.priceSlider === 50 (проходило), в calcPnL добавочно сверялась
+// цена (не проходило), и панель молча уходила на Блэка-Шоулза.
+function atSpotPoint(price) {
+  const tol = Math.max(S.spotPrice * 0.001, 1e-6);
+  return Math.abs(price - S.spotPrice) <= tol;
+}
+
 function onPriceSlider(val) {
   S.priceSlider = parseFloat(val);
   const price = getSliderPrice();
@@ -3355,7 +3375,7 @@ function renderLegs() {
     const legDir = leg.direction === 'buy' ? 1 : -1;
     const slidersAtDefault = (evalIvShift === 0)
       && (evalDayFraction === 0)
-      && (S.priceSlider === 50);  // ползунок цены в центре (= текущий спот)
+      && atSpotPoint(evalSpot);   // v52: то же условие, что и в calcPnL
     let legPnl = 0;
     let currentPrice = 0; // цена ноги в текущем состоянии (для отображения и P&L)
     if (isOpt) {
@@ -3423,7 +3443,7 @@ function updateLegPnlCells() {
     // ползунках (точный P&L), BS при симуляции
     const slidersAtDefault = (evalIvShift === 0)
       && (evalDayFraction === 0)
-      && (S.priceSlider === 50);  // ползунок цены в центре (= текущий спот)
+      && atSpotPoint(evalSpot);   // v52: то же условие, что и в calcPnL
     if (isOpt) {
       if (slidersAtDefault && typeof leg.currentMark === 'number' && leg.currentMark > 0) {
         currentPrice = leg.currentMark;
@@ -3869,7 +3889,7 @@ async function loadStrategy(name) {
 function resetSimSliders() {
   S.ivShift = 0;
   S.timeDay = 0;
-  S.priceSlider = 50;
+  S.priceSlider = spotSliderPos();   // v52: в точку спота, а не в середину шкалы
   const ivEl = document.getElementById('iv-slider');
   const ivVal = document.getElementById('iv-val');
   const tmEl = document.getElementById('time-slider');
@@ -3881,8 +3901,8 @@ function resetSimSliders() {
   if (ivVal) ivVal.textContent = '+0%';
   if (tmEl) tmEl.value = 0;
   if (tmVal) tmVal.textContent = tr('day_n', { n: 0 });
-  if (pvEl) pvEl.value = 50;
-  if (phEl) phEl.value = 50;
+  if (pvEl) pvEl.value = S.priceSlider;
+  if (phEl) phEl.value = S.priceSlider;
   const resetPrice = getSliderPrice();
   const badge = document.getElementById('price-val-badge');
   if (badge) badge.textContent = '$' + Math.round(resetPrice);
@@ -4913,12 +4933,13 @@ function setAsset(asset) {
     S.spotPrice = ASSET_PRICES[asset] || 100;
     S.baseSpotPrice = S.spotPrice;
   }
-  S.priceSlider = 50; // сбрасываем ползунок в центр
-  document.getElementById('price-slider-v').value = 50;
-  const phEl2 = document.getElementById('price-slider-h');
-  if (phEl2) phEl2.value = 50;
   document.getElementById('spot-price-display').textContent = S.spotPrice.toLocaleString();
   S.legs = [];
+  // v52: ползунок ставим ПОСЛЕ очистки ног — диапазон оси зависит от страйков
+  S.priceSlider = spotSliderPos();
+  document.getElementById('price-slider-v').value = S.priceSlider;
+  const phEl2 = document.getElementById('price-slider-h');
+  if (phEl2) phEl2.value = S.priceSlider;
   renderLegs();
   updateRightPanel();
   drawChart();
@@ -4962,8 +4983,8 @@ async function connectExchange() {
       S.spotPrice = price;
       S.baseSpotPrice = price;
       ASSET_PRICES[S.asset] = price;
-      S.priceSlider = 50;
-      document.getElementById('price-slider-v').value = 50;
+      S.priceSlider = spotSliderPos();
+      document.getElementById('price-slider-v').value = S.priceSlider;
       document.getElementById('spot-price-display').textContent = price.toLocaleString();
       updateRightPanel();
       drawChart();
@@ -5065,7 +5086,7 @@ async function fetchAndApplySpotPrice(asset, exchange) {
     if (disp) disp.textContent = price.toLocaleString('en-US', { maximumFractionDigits: fmt });
     if (badge) badge.classList.remove('loading');
     // Если ползунок цены в центре — обновляем бейджи на ползунках
-    if (Math.abs(S.priceSlider - 50) < 5) {
+    if (Math.abs(S.priceSlider - spotSliderPos()) < 5) {
       const pvb = document.getElementById('price-val-badge');
       if (pvb) pvb.textContent = '$' + Math.round(price);
       const phv = document.getElementById('price-h-val');
@@ -5990,7 +6011,8 @@ async function refreshPrice() {
         (S.baseSpotPrice === 0 || price < S.baseSpotPrice * 10)) {
       // Обновляем базовый спот и сбрасываем ползунок только если пользователь
       // не двигал его (значение близко к 50)
-      const sliderNearCenter = Math.abs(S.priceSlider - 50) < 5;
+      // v52: сравниваем со спотовой позицией (её считаем ДО обновления цены)
+      const sliderNearCenter = Math.abs(S.priceSlider - spotSliderPos()) < 5;
       S.baseSpotPrice = price;
       ASSET_PRICES[S.asset] = price;
       // v01 пункт 1: каждое обновление сохраняем в кеш для следующего старта
@@ -6001,14 +6023,14 @@ async function refreshPrice() {
       } catch(e) {}
       if (sliderNearCenter) {
         S.spotPrice = price;
-        S.priceSlider = 50;
-        document.getElementById('price-slider-v').value = 50;
+        S.priceSlider = spotSliderPos();   // v52: уже по новой цене
+        document.getElementById('price-slider-v').value = S.priceSlider;
         document.getElementById('price-val-badge').textContent = '$'+Math.round(price);
         // v01 пункт 1: синхронизируем горизонтальный ползунок цены (portrait)
         const phv = document.getElementById('price-h-val');
         if (phv) phv.textContent = '$' + Math.round(price);
         const phs = document.getElementById('price-slider-h');
-        if (phs) phs.value = 50;
+        if (phs) phs.value = S.priceSlider;
       }
       // v01 пункт 1: форматирование с учётом порядка цены (для XRP=0.55, MNT=0.80 нужно больше знаков)
       const fmt = price < 1 ? 6 : price < 100 ? 4 : 2;
