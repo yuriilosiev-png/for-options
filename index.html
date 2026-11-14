@@ -5527,7 +5527,11 @@ function _tpslFromPos(pos) {
   return { tp: num(pos && pos.takeProfit), sl: num(pos && pos.stopLoss) };
 }
 
-async function importPositions() {
+async function importPositions(opts) {
+  // v53: silent — вызов не пользователем, а автозапуском при старте.
+  // Тогда молчим, если позиций на бирже нет: восстановленный портфель остаётся
+  // как есть, и тост при каждом запуске не мозолит глаза. Ошибки показываем.
+  const silent = !!(opts && opts.silent);
   // В APK/WebView localStorage может не сохраняться между сессиями —
   // восстанавливаем credentials если есть, даже если S.connected = false
   const savedKey = localStorage.getItem('oa-apiKey');
@@ -5552,20 +5556,24 @@ async function importPositions() {
     return;
   }
 
+  // v53: кнопки может не быть в DOM (автозапуск) — работаем без неё
   const btn = document.querySelector('.leg-action-btn.import-btn');
-  const origText = btn.textContent;
+  const origText = btn ? btn.textContent : '';
 
   // 🟢1 FIX: прогресс-индикатор с анимацией
   let progressStep = 0;
   const _ip = tr('imp_progress');
   const progressSteps = [_ip+'.', _ip+'..', _ip+'...'];
   const progressTimer = setInterval(() => {
-    btn.textContent = progressSteps[progressStep % 3];
+    if (btn) btn.textContent = progressSteps[progressStep % 3];
     progressStep++;
   }, 400);
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
 
-  const stopProgress = () => { clearInterval(progressTimer); btn.textContent = origText; btn.disabled = false; };
+  const stopProgress = () => {
+    clearInterval(progressTimer);
+    if (btn) { btn.textContent = origText; btn.disabled = false; }
+  };
 
   try {
     const exchange = S.exchange;
@@ -5833,10 +5841,13 @@ async function importPositions() {
         stopProgress();
         // v49: если биржа отвечала ошибкой, показываем её, а не "позиций нет".
         const le = window.__lastBybitErr;
-        showToast('info', tr('imp_none_bybit') + (le ? '\n\n' + tr('imp_last_err') + ' ' + le : ''));
+        if (!silent || le) {
+          showToast('info', tr('imp_none_bybit') + (le ? '\n\n' + tr('imp_last_err') + ' ' + le : ''));
+        }
         return;
       }
 
+      newLegs.forEach(function(l){ l._imported = true; });   // v53
       S.legs = newLegs;
       if (newLegs[0].asset) {
         S.asset = newLegs[0].asset;
@@ -5920,7 +5931,7 @@ async function importPositions() {
 
       if (!newLegs.length) {
         stopProgress();
-        showToast('error', tr('imp_unrecognized_dbt'));
+        if (!silent) showToast('error', tr('imp_unrecognized_dbt'));
         return;
       }
 
@@ -5953,6 +5964,7 @@ async function importPositions() {
         console.warn('[importPositions] Deribit: не удалось дотянуть IV:', e.message);
       }
 
+      newLegs.forEach(function(l){ l._imported = true; });   // v53
       S.legs = newLegs;
       if (newLegs[0].asset) {
         S.asset = newLegs[0].asset;
@@ -10726,6 +10738,28 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // 🟠5: восстанавливаем сохранённый портфель из localStorage
   loadPortfolioFromStorage();
+
+  // ── v53: позиции подтягиваются с биржи сразу при запуске ──
+  // Портфель, восстановленный из localStorage, хранит цены на момент прошлого
+  // сеанса: до нажатия «Импорт» колонка P&L показывала устаревшие числа.
+  // Осторожность с затиранием: импорт делает S.legs = newLegs, то есть сносит
+  // всё, что было. Поэтому автозапуск разрешён, только когда ног нет или все
+  // они помечены _imported, то есть пришли из прошлого импорта. Позицию,
+  // собранную руками, не трогаем — её обновляют кнопкой, как раньше.
+  setTimeout(function autoImportOnStart() {
+    try {
+      if (!localStorage.getItem('oa-apiKey') || !localStorage.getItem('oa-apiSecret')) return;
+      const legs = S.legs || [];
+      const safe = legs.length === 0 || legs.every(function (l) { return l._imported; });
+      if (!safe) {
+        console.log('[autoImport] пропуск: в портфеле есть ноги, собранные вручную');
+        return;
+      }
+      importPositions({ silent: true });
+    } catch (e) {
+      console.warn('[autoImport]', e.message);
+    }
+  }, 1200);
 
   // Загружаем алерты и запускаем таймер проверки
   loadAlerts();
