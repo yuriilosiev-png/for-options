@@ -2421,6 +2421,10 @@ const S = {
   spotPrice: 2287.71,
   baseSpotPrice: 2287.71, // оригинальный спот для расчёта диапазона оси X — не меняется ползунком
   legs: [],
+  // v54: все импортированные ноги по ВСЕМ активам. В S.legs живёт только
+  // срез по S.asset — считать BTC и ETH в одном P&L нельзя.
+  importPool: [],
+  importPoolTs: 0,
   timeDay: 0,
   ivShift: 0,
   priceSlider: 50,
@@ -2438,6 +2442,91 @@ const ASSET_PRICES = {
   XRP: 0.55, MNT: 0.80, DOGE: 0.12, PAXG: 3200.00, XAUT: 3300.00,
   AVAX: 20.00, TRX: 0.30
 };
+
+// ═══════════════════════════════════════════════════
+// v54: РАЗДЕЛЕНИЕ ИМПОРТА ПО АКТИВАМ
+// Биржа отдаёт открытые позиции сразу по всем базовым монетам. Раньше все они
+// складывались в S.legs, а весь расчёт (calcPnL, calcGreeks, getPriceRange,
+// drawChart) гоняет один спот по всем ногам. Для портфеля BTC+ETH это давало
+// бессмыслицу: ETH-колл со страйком 2300 оценивался при споте 55 784 (цена BTC)
+// и показывал +281 895$ прибыли, а ось X растягивалась на 10k–80k.
+// Теперь импорт целиком кладётся в S.importPool, а в расчёт идёт только срез
+// по выбранному активу; переключатель актива сверху листает срезы.
+// ═══════════════════════════════════════════════════
+function splitLegsByAsset(legs) {
+  const m = new Map();
+  for (const l of (legs || [])) {
+    const a = l.asset || '?';
+    if (!m.has(a)) m.set(a, []);
+    m.get(a).push(l);
+  }
+  return m;
+}
+
+function setImportPool(legs) {
+  S.importPool = (legs || []).slice();
+  S.importPoolTs = Date.now();
+  try {
+    localStorage.setItem('oa-import-pool', JSON.stringify(S.importPool));
+    localStorage.setItem('oa-import-pool-ts', String(S.importPoolTs));
+  } catch(e){}
+}
+
+// ── v55: автоподгрузка ног при переключении актива ──
+// Пул свежий и по активу в нём что-то есть → показываем мгновенно и только
+// освежаем mark одним запросом тикеров. Пусто или протухло → тихо идём на биржу.
+// Кнопку «Импорт» жать не надо.
+let _autoLoadToken = 0;
+let _autoLoadBusy = false;
+const POOL_STALE_MS = 60000;
+
+function autoLoadLegsForAsset(asset) {
+  const token = ++_autoLoadToken;
+  // Небольшая задержка: пока пользователь щёлкает по списку активов, лишние
+  // запросы к бирже не уходят — отрабатывает только последний выбор.
+  setTimeout(async function () {
+    if (token !== _autoLoadToken || _autoLoadBusy) return;
+    // Ручной портфель не трогаем: подгружаем только когда пусто или всё с биржи.
+    const legs = S.legs || [];
+    if (legs.length && !legs.every(l => l._imported)) return;
+    if (!S.apiKey && !localStorage.getItem('oa-apiKey')) return;
+    _autoLoadBusy = true;
+    try {
+      const fresh = (Date.now() - (S.importPoolTs || 0)) < POOL_STALE_MS;
+      if (poolLegsForAsset(asset).length && fresh) {
+        await refreshLegMarks();
+        if (token === _autoLoadToken) { renderLegs(); updateRightPanel(); drawChart(); }
+      } else {
+        // quiet — без тоста «Импортировано N»: при переключении актива он лишний
+        await importPositions({ silent: true, quiet: true, keepAsset: asset });
+      }
+    } catch (e) {
+      console.warn('[autoLoad] не вышло:', e.message);
+    } finally {
+      _autoLoadBusy = false;
+    }
+  }, 350);
+}
+
+function poolLegsForAsset(a) {
+  return (S.importPool || []).filter(l => l.asset === a);
+}
+
+// Какой актив показать после импорта: текущий, если по нему что-то пришло,
+// иначе тот, где ног больше всего — он интереснее пользователю.
+function pickImportAsset(map, preferred) {
+  if (preferred && map.has(preferred) && map.get(preferred).length) return preferred;
+  let best = null, n = -1;
+  for (const [a, arr] of map) { if (arr.length > n) { best = a; n = arr.length; } }
+  return best;
+}
+
+// "BTC 1 · ETH 2" — для тоста и подсказки под таблицей
+function assetBreakdown(map, skip) {
+  const parts = [];
+  for (const [a, arr] of map) { if (a !== skip) parts.push(a + ' ' + arr.length); }
+  return parts.join(' · ');
+}
 
 // ═══════════════════════════════════════════════════
 // BLACK-SCHOLES ENGINE
@@ -3344,6 +3433,11 @@ function addLeg() {
 
 function deleteLeg(id) {
   S.legs = S.legs.filter(l => l.id !== id);
+  // v54: убираем и из пула — иначе нога вернётся при переключении актива туда-обратно
+  if (S.importPool && S.importPool.length) {
+    S.importPool = S.importPool.filter(l => l.id !== id);
+    try { localStorage.setItem('oa-import-pool', JSON.stringify(S.importPool)); } catch(e){}
+  }
   savePortfolioToStorage(); // 🟠5 автосохранение
   renderLegs();
   updateRightPanel();
@@ -3422,6 +3516,17 @@ function renderLegs() {
       <td><button class="del-leg-btn" onclick="deleteLeg(${leg.id})">✕</button></td>
     </tr>`;
   }).join('');
+
+  // v54: если в импорте есть другие активы — говорим об этом прямо под таблицей.
+  // Без подсказки пользователь решит, что часть позиций потерялась.
+  try {
+    const rest = assetBreakdown(splitLegsByAsset(S.importPool), S.asset);
+    if (rest) {
+      tbody.insertAdjacentHTML('beforeend',
+        `<tr><td colspan="11" style="text-align:center;color:var(--text3);padding:8px;font-size:11px">` +
+        tr('legs_other_assets', { a: S.asset, rest }) + `</td></tr>`);
+    }
+  } catch(e) {}
 }
 
 // Точечное обновление только P&L ячеек таблицы ног (без перестройки DOM).
@@ -4934,7 +5039,10 @@ function setAsset(asset) {
     S.baseSpotPrice = S.spotPrice;
   }
   document.getElementById('spot-price-display').textContent = S.spotPrice.toLocaleString();
-  S.legs = [];
+  // v54: если актив есть в импортированном пуле — показываем его ноги,
+  // а не пустой портфель. Ручные ноги пула не касаются и очищаются как раньше.
+  const _pooled = poolLegsForAsset(asset);
+  S.legs = _pooled.length ? _pooled.slice() : [];
   // v52: ползунок ставим ПОСЛЕ очистки ног — диапазон оси зависит от страйков
   S.priceSlider = spotSliderPos();
   document.getElementById('price-slider-v').value = S.priceSlider;
@@ -4945,6 +5053,7 @@ function setAsset(asset) {
   drawChart();
   // v01 пункт 1: после fallback'а тянем РЕАЛЬНУЮ цену с биржи (публичный endpoint)
   fetchAndApplySpotPrice(asset, S.exchange);
+  autoLoadLegsForAsset(asset);   // v55
 }
 
 // ═══════════════════════════════════════════════════
@@ -5532,6 +5641,10 @@ async function importPositions(opts) {
   // Тогда молчим, если позиций на бирже нет: восстановленный портфель остаётся
   // как есть, и тост при каждом запуске не мозолит глаза. Ошибки показываем.
   const silent = !!(opts && opts.silent);
+  // v55: quiet — не показывать тост об успехе (автоподгрузка при смене актива).
+  // keepAsset — не переключать актив самостоятельно: его уже выбрал пользователь.
+  const quiet = !!(opts && opts.quiet);
+  const keepAsset = (opts && opts.keepAsset) || null;
   // В APK/WebView localStorage может не сохраняться между сессиями —
   // восстанавливаем credentials если есть, даже если S.connected = false
   const savedKey = localStorage.getItem('oa-apiKey');
@@ -5841,6 +5954,15 @@ async function importPositions(opts) {
         stopProgress();
         // v49: если биржа отвечала ошибкой, показываем её, а не "позиций нет".
         const le = window.__lastBybitErr;
+        // v55: это автоподгрузка после смены актива, и биржа без ошибки ответила
+        // «пусто» — значит позиций по активу действительно нет, убираем старое.
+        // На автозапуске при старте (silent без quiet) портфель не трогаем:
+        // там пустой ответ может быть временным, а восстановленные ноги нужны.
+        if (quiet && !le) {
+          setImportPool([]);
+          S.legs = [];
+          renderLegs(); updateRightPanel(); drawChart();
+        }
         if (!silent || le) {
           showToast('info', tr('imp_none_bybit') + (le ? '\n\n' + tr('imp_last_err') + ' ' + le : ''));
         }
@@ -5848,10 +5970,15 @@ async function importPositions(opts) {
       }
 
       newLegs.forEach(function(l){ l._imported = true; });   // v53
-      S.legs = newLegs;
-      if (newLegs[0].asset) {
-        S.asset = newLegs[0].asset;
-        document.getElementById('asset-select').value = S.asset;
+      setImportPool(newLegs);                                 // v54
+      const _byAsset = splitLegsByAsset(newLegs);
+      // v55: keepAsset — показываем ровно тот актив, который выбрал пользователь,
+      // даже если позиций по нему нет. Иначе импорт перебрасывал бы его на другой.
+      const _pick = keepAsset || pickImportAsset(_byAsset, S.asset);
+      S.legs = (_byAsset.get(_pick) || []).slice();
+      if (_pick && !keepAsset) {
+        S.asset = _pick;
+        document.getElementById('asset-select').value = _pick;
         // Тянем РЕАЛЬНЫЙ текущий спот и обновляем baseSpotPrice — иначе ось X и
         // проверка "ползунки в дефолте" работают от старого спота → график рисует
         // BS-симуляцию вместо реального mark.
@@ -5865,7 +5992,11 @@ async function importPositions(opts) {
       updateRightPanel();
       drawChart();
       stopProgress();
-      showToast('success', tr('imp_done', {n: newLegs.length}));
+      if (!quiet) {
+        const _rest = assetBreakdown(_byAsset, _pick);
+        showToast('success', tr('imp_done', {n: newLegs.length})
+          + (_rest ? '\n' + tr('imp_split', { a: _pick, rest: _rest }) : ''));
+      }
 
     } else {
       // 🟠6 FIX: Deribit импорт реализован
@@ -5931,6 +6062,11 @@ async function importPositions(opts) {
 
       if (!newLegs.length) {
         stopProgress();
+        if (quiet) {   // v55: см. комментарий в ветке Bybit
+          setImportPool([]);
+          S.legs = [];
+          renderLegs(); updateRightPanel(); drawChart();
+        }
         if (!silent) showToast('error', tr('imp_unrecognized_dbt'));
         return;
       }
@@ -5965,10 +6101,13 @@ async function importPositions(opts) {
       }
 
       newLegs.forEach(function(l){ l._imported = true; });   // v53
-      S.legs = newLegs;
-      if (newLegs[0].asset) {
-        S.asset = newLegs[0].asset;
-        document.getElementById('asset-select').value = S.asset;
+      setImportPool(newLegs);                                 // v54
+      const _byAssetD = splitLegsByAsset(newLegs);
+      const _pickD = keepAsset || pickImportAsset(_byAssetD, S.asset);
+      S.legs = (_byAssetD.get(_pickD) || []).slice();
+      if (_pickD && !keepAsset) {
+        S.asset = _pickD;
+        document.getElementById('asset-select').value = _pickD;
         await fetchAndApplySpotPrice(S.asset, 'deribit').catch(() => {
           S.spotPrice = ASSET_PRICES[S.asset] || S.spotPrice;
           S.baseSpotPrice = S.spotPrice;
@@ -5979,7 +6118,11 @@ async function importPositions(opts) {
       updateRightPanel();
       drawChart();
       stopProgress();
-      showToast('success', tr('imp_done_dbt', {n: newLegs.length}));
+      if (!quiet) {
+        const _restD = assetBreakdown(_byAssetD, _pickD);
+        showToast('success', tr('imp_done_dbt', {n: newLegs.length})
+          + (_restD ? '\n' + tr('imp_split', { a: _pickD, rest: _restD }) : ''));
+      }
     }
 
   } catch(e) {
@@ -7112,6 +7255,16 @@ function loadPortfolioFromStorage() {
         try { localStorage.setItem('oa-portfolio', JSON.stringify(legs)); } catch(e){}
       }
       S.legs = legs;
+      // v54: поднимаем пул импорта, чтобы переключатель актива сразу листал
+      // срезы по другим монетам, а не ждал нового импорта.
+      try {
+        const rawPool = localStorage.getItem('oa-import-pool');
+        if (rawPool) {
+          const pool = JSON.parse(rawPool);
+          if (Array.isArray(pool)) S.importPool = pool;
+          S.importPoolTs = parseInt(localStorage.getItem('oa-import-pool-ts') || '0', 10) || 0;
+        }
+      } catch(e) { console.warn('[portfolio] пул импорта не поднялся:', e.message); }
       renderLegs();
       updateRightPanel();
       drawChart();
@@ -11272,6 +11425,8 @@ const I18N = {
     imp_unrecognized:"Positions received but could not be recognized.\nSee console (F12) for details.",
     imp_unrecognized_dbt:"Positions received but the format could not be recognized.\nSee console (F12).",
     imp_done:"Imported {n} positions",
+    imp_split:"Showing {a}. Also imported: {rest} — switch the asset at the top.",
+    legs_other_assets:"Other assets in this import: {rest}. The chart, P&L and Greeks cover {a} only — switch the asset at the top to see them.",
     imp_done_dbt:"Imported {n} positions from Deribit",
     imp_deribit_auth:"Deribit authorization failed: ",
     imp_no_token:"no token",
@@ -11697,6 +11852,8 @@ const I18N = {
     imp_unrecognized:"Позиции получены, но не удалось их распознать.\nПосмотрите консоль (F12) для деталей.",
     imp_unrecognized_dbt:"Позиции получены, но не удалось распознать формат.\nПосмотрите консоль (F12).",
     imp_done:"Импортировано {n} позиций",
+    imp_split:"Показан {a}. Ещё импортировано: {rest} — переключи актив сверху.",
+    legs_other_assets:"В импорте есть другие активы: {rest}. График, P&L и греки считаются только по {a} — переключи актив сверху.",
     imp_done_dbt:"Импортировано {n} позиций с Deribit",
     imp_deribit_auth:"Deribit авторизация не удалась: ",
     imp_no_token:"нет токена",
