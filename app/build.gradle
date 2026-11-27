@@ -7,8 +7,8 @@ android {
         applicationId "com.options.analyst"
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 17
-        versionName "2.5.1"
+        versionCode 18
+        versionName "2.5.2"
     }
     signingConfigs {
         release {
@@ -20,7 +20,10 @@ android {
     }
     buildTypes {
         release {
-            minifyEnabled false
+            // 2.5.2: R8 включён по рекомендации Play Console (память и скорость).
+            // Классы приложения и мост AndroidBridge защищены в proguard-rules.pro.
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
         debug { minifyEnabled false }
@@ -45,4 +48,7 @@ dependencies {
     implementation 'androidx.core:core:1.13.1'
     // v50: Play In-App Review — окно оценки внутри приложения
     implementation 'com.google.android.play:review:2.0.1'
+    // 2.5.2: Play Console пометил androidx.fragment 1.0.0 как устаревшую. Её тянут
+    // Firebase и Play-библиотеки транзитивно; явная зависимость поднимает версию до 1.8.9.
+    implementation 'androidx.fragment:fragment:1.8.9'
 }
